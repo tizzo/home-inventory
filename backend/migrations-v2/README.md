@@ -41,6 +41,7 @@ NNNN_description.sql
 | 0069 | Allowed emails table |
 | 0070-0072 | Floor plans table + rooms.floor_plan_id |
 | 0073 | Shelving unit positions table |
+| 0074 | Floor plan suggestion jobs table |
 
 ## Running Migrations
 
@@ -82,7 +83,7 @@ The tower_sessions schema and table are created in migrations 0001-0002. This me
 ## Adding New Migrations
 
 When adding new migrations:
-1. Use the next sequence number (e.g., `0074_xxx.sql`)
+1. Use the next sequence number (e.g., `0075_xxx.sql`)
 2. Include `-- sqlx:no-transaction` at the top
 3. Use `CREATE INDEX ASYNC` instead of `CREATE INDEX`
 4. Avoid foreign key constraints

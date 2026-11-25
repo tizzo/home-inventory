@@ -13,12 +13,14 @@ use crate::app::AppState;
 use crate::middleware::auth::AuthUser;
 use crate::models::{
     CreateFloorPlanRequest, FloorPlan, FloorPlanDetailResponse, FloorPlanResponse, FloorPlanRoom,
-    FloorPlanUnit, FloorPlanUploadUrlRequest, PlacementSuggestionsResponse, PresignedUploadUrl,
+    FloorPlanUploadUrlRequest, PlacementSuggestion, PresignedUploadUrl, SuggestionJobResponse,
     UnitPosition, UpdateFloorPlanRequest,
 };
 use crate::services::floor_plan::{
-    floor_plan_extension, is_floor_plan_key, is_valid_percent, new_floor_plan_key,
-    MAX_FLOOR_PLAN_BYTES, MAX_FLOOR_PLAN_DIMENSION,
+    floor_plan_extension, is_floor_plan_key, is_valid_percent, load_floor_plan_rooms,
+    new_floor_plan_key, SuggestionJobContext, SuggestionJobDispatcher, JOB_FAILED, JOB_PENDING,
+    JOB_RUNNING, JOB_STALE_AFTER_SECS, JOB_STALE_MESSAGE, MAX_FLOOR_PLAN_BYTES,
+    MAX_FLOOR_PLAN_DIMENSION,
 };
 
 const UPLOAD_URL_EXPIRES_SECS: i32 = 3600;
@@ -252,6 +254,18 @@ pub async fn delete_floor_plan(
     // Each step is safe to repeat, so a failure part way through can be retried
     // by deleting again. The database row goes before the image so a storage
     // failure can never leave a floor plan that points at a missing file.
+    if let Err(e) = sqlx::query("DELETE FROM floor_plan_suggestion_jobs WHERE floor_plan_id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!(
+            "Failed to delete suggestion jobs for floor plan {}: {:?}",
+            id,
+            e
+        );
+    }
+
     sqlx::query(
         r#"
         DELETE FROM shelving_unit_positions
@@ -411,48 +425,130 @@ pub async fn delete_unit_position(
 // AI-assisted placement
 // ============================================================================
 
-/// Ask the vision service where the unplaced shelving units belong
-pub async fn suggest_placements(
+/// Hands suggestion jobs to the worker; set up on first use.
+static SUGGESTION_JOBS: tokio::sync::OnceCell<SuggestionJobDispatcher> =
+    tokio::sync::OnceCell::const_new();
+
+/// Start asking the AI where the unplaced shelving units belong.
+///
+/// Returns at once with a job to poll, because the answer can take longer than
+/// the API Gateway timeout.
+pub async fn start_suggestion_job(
     State(state): State<Arc<AppState>>,
-    _user: AuthUser,
+    AuthUser(user_id): AuthUser,
     Path(floor_plan_id): Path<Uuid>,
-) -> Result<Json<PlacementSuggestionsResponse>, StatusCode> {
-    let vision = state.vision.as_ref().ok_or_else(|| {
+) -> Result<(StatusCode, Json<SuggestionJobResponse>), StatusCode> {
+    let vision = state.vision.clone().ok_or_else(|| {
         tracing::error!("Vision service not available - ANTHROPIC_API_KEY not set");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
 
-    let floor_plan = fetch_floor_plan(&state, floor_plan_id).await?;
-    let rooms = fetch_rooms_with_units(&state, floor_plan_id).await?;
+    fetch_floor_plan(&state, floor_plan_id).await?;
 
-    let has_unplaced_units = rooms
-        .iter()
-        .flat_map(|room| room.units.iter())
-        .any(|unit| unit.position.is_none());
-    if !has_unplaced_units {
-        return Ok(Json(PlacementSuggestionsResponse {
+    let job_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO floor_plan_suggestion_jobs (id, floor_plan_id, status, created_by) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(job_id)
+    .bind(floor_plan_id)
+    .bind(JOB_PENDING)
+    .bind(user_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to create suggestion job: {:?}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    let context = SuggestionJobContext {
+        db: state.db.clone(),
+        s3: state.s3.clone(),
+        vision,
+    };
+    let dispatcher = SUGGESTION_JOBS
+        .get_or_init(SuggestionJobDispatcher::from_env)
+        .await;
+    if let Err(e) = dispatcher.dispatch(context, job_id).await {
+        tracing::error!("Failed to start suggestion job {}: {:?}", job_id, e);
+        sqlx::query("UPDATE floor_plan_suggestion_jobs SET status = $2, error = $3 WHERE id = $1")
+            .bind(job_id)
+            .bind(JOB_FAILED)
+            .bind("Could not start the AI suggestion job.")
+            .execute(&state.db)
+            .await
+            .ok();
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SuggestionJobResponse {
+            id: job_id,
+            status: JOB_PENDING.to_string(),
             suggestions: vec![],
+            error: None,
+        }),
+    ))
+}
+
+/// Check on a suggestion job
+pub async fn get_suggestion_job(
+    State(state): State<Arc<AppState>>,
+    _user: AuthUser,
+    Path((floor_plan_id, job_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<SuggestionJobResponse>, StatusCode> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        status: String,
+        suggestions: Option<String>,
+        error: Option<String>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let row: Row = sqlx::query_as(
+        "SELECT status, suggestions, error, updated_at FROM floor_plan_suggestion_jobs \
+         WHERE id = $1 AND floor_plan_id = $2",
+    )
+    .bind(job_id)
+    .bind(floor_plan_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to fetch suggestion job: {:?}", e);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .ok_or(StatusCode::NOT_FOUND)?;
+
+    // A job that never finished would otherwise be polled forever
+    let unfinished = row.status == JOB_PENDING || row.status == JOB_RUNNING;
+    let age = chrono::Utc::now() - row.updated_at;
+    if unfinished && age.num_seconds() > JOB_STALE_AFTER_SECS {
+        return Ok(Json(SuggestionJobResponse {
+            id: job_id,
+            status: JOB_FAILED.to_string(),
+            suggestions: vec![],
+            error: Some(JOB_STALE_MESSAGE.to_string()),
         }));
     }
 
-    let image = state
-        .s3
-        .get_object_bytes(&floor_plan.s3_key)
-        .await
+    let suggestions: Vec<PlacementSuggestion> = row
+        .suggestions
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
         .map_err(|e| {
-            tracing::error!("Failed to download floor plan image: {:?}", e);
+            tracing::error!("Stored suggestions for job {} are invalid: {:?}", job_id, e);
             StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        })?
+        .unwrap_or_default();
 
-    let suggestions = vision
-        .suggest_floor_plan_placements(&image, &floor_plan.content_type, &rooms)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to get placement suggestions: {:?}", e);
-            StatusCode::BAD_GATEWAY
-        })?;
-
-    Ok(Json(PlacementSuggestionsResponse { suggestions }))
+    Ok(Json(SuggestionJobResponse {
+        id: job_id,
+        status: row.status,
+        suggestions,
+        error: row.error,
+    }))
 }
 
 // ============================================================================
@@ -529,71 +625,12 @@ async fn fetch_rooms_with_units(
     state: &AppState,
     floor_plan_id: Uuid,
 ) -> Result<Vec<FloorPlanRoom>, StatusCode> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        room_id: Uuid,
-        room_name: String,
-        unit_id: Option<Uuid>,
-        unit_name: Option<String>,
-        unit_description: Option<String>,
-        x_percent: Option<f64>,
-        y_percent: Option<f64>,
-    }
-
-    let rows: Vec<Row> = sqlx::query_as(
-        r#"
-        SELECT
-            r.id AS room_id,
-            r.name AS room_name,
-            su.id AS unit_id,
-            su.name AS unit_name,
-            su.description AS unit_description,
-            p.x_percent,
-            p.y_percent
-        FROM rooms r
-        LEFT JOIN shelving_units su ON su.room_id = r.id
-        LEFT JOIN shelving_unit_positions p ON p.shelving_unit_id = su.id
-        WHERE r.floor_plan_id = $1
-        ORDER BY r.name, r.id, su.name, su.id
-        "#,
-    )
-    .bind(floor_plan_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| {
-        tracing::error!("Failed to fetch floor plan rooms: {:?}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    let mut rooms: Vec<FloorPlanRoom> = Vec::new();
-    for row in rows {
-        if rooms.last().map(|room| room.id) != Some(row.room_id) {
-            rooms.push(FloorPlanRoom {
-                id: row.room_id,
-                name: row.room_name,
-                units: Vec::new(),
-            });
-        }
-
-        // A room with no shelving units still appears, with an empty list
-        if let (Some(id), Some(name), Some(room)) = (row.unit_id, row.unit_name, rooms.last_mut()) {
-            let position = match (row.x_percent, row.y_percent) {
-                (Some(x_percent), Some(y_percent)) => Some(UnitPosition {
-                    x_percent,
-                    y_percent,
-                }),
-                _ => None,
-            };
-            room.units.push(FloorPlanUnit {
-                id,
-                name,
-                description: row.unit_description,
-                position,
-            });
-        }
-    }
-
-    Ok(rooms)
+    load_floor_plan_rooms(&state.db, floor_plan_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch floor plan rooms: {:?}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 // ============================================================================
@@ -622,6 +659,10 @@ pub fn floor_plan_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/api/floor-plans/:id/suggest-placements",
-            post(suggest_placements),
+            post(start_suggestion_job),
+        )
+        .route(
+            "/api/floor-plans/:id/suggestion-jobs/:job_id",
+            get(get_suggestion_job),
         )
 }

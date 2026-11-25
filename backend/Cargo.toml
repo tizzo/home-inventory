@@ -67,6 +67,7 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sigv4 = "1"
 # DSQL IAM authentication
 aws-sdk-dsql = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-lambda = { version = "1", features = ["behavior-version-latest"] }
 url = "2.5"
 urlencoding = "2.1"
 
@@ -77,7 +78,6 @@ base64 = "0.22"
 oauth2 = "4.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 time = "0.3"
-cargo-lambda = "1.8.6"
 
 
 

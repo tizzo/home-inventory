@@ -99,7 +99,7 @@ pub struct FloorPlanDetailResponse {
 }
 
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacementSuggestion {
     pub shelving_unit_id: Uuid,
     pub x_percent: f64,
@@ -109,8 +109,16 @@ pub struct PlacementSuggestion {
     pub reasoning: String,
 }
 
+/// A request for AI placement suggestions, which runs in the background.
+/// Poll it until `status` is "complete" or "failed".
 #[typeshare]
 #[derive(Debug, Serialize)]
-pub struct PlacementSuggestionsResponse {
+pub struct SuggestionJobResponse {
+    pub id: Uuid,
+    /// "pending", "running", "complete" or "failed"
+    pub status: String,
+    /// Empty until the job is complete
     pub suggestions: Vec<PlacementSuggestion>,
+    /// Why the job failed, worded for the user
+    pub error: Option<String>,
 }

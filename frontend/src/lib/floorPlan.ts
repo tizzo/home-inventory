@@ -1,4 +1,9 @@
-import type { FloorPlanDetailResponse, UnitPosition } from '../types/generated';
+import type {
+  FloorPlanDetailResponse,
+  PlacementSuggestion,
+  SuggestionJobResponse,
+  UnitPosition,
+} from "../types/generated";
 
 /** Largest image the backend accepts, so it always fits the AI request. */
 export const MAX_FLOOR_PLAN_BYTES = 7 * 1024 * 1024;
@@ -9,7 +14,11 @@ export const MAX_FLOOR_PLAN_DIMENSION = 8000;
 /** Long edge used when an oversized image has to be re-encoded. */
 export const RESIZED_FLOOR_PLAN_EDGE = 4000;
 
-export const FLOOR_PLAN_CONTENT_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+export const FLOOR_PLAN_CONTENT_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+];
 
 export interface Size {
   width: number;
@@ -25,7 +34,7 @@ export function clampPercent(value: number): number {
 export function pointToPosition(
   clientX: number,
   clientY: number,
-  rect: { left: number; top: number; width: number; height: number }
+  rect: { left: number; top: number; width: number; height: number },
 ): UnitPosition {
   if (rect.width <= 0 || rect.height <= 0) {
     return { x_percent: 0, y_percent: 0 };
@@ -41,7 +50,7 @@ export function movePosition(
   start: UnitPosition,
   deltaX: number,
   deltaY: number,
-  size: Size
+  size: Size,
 ): UnitPosition {
   if (size.width <= 0 || size.height <= 0) return start;
   return {
@@ -62,7 +71,11 @@ export function fitWithin(size: Size, maxEdge: number): Size {
 }
 
 /** Whether a file can be uploaded as it is, without re-encoding. */
-export function canUploadAsIs(type: string, bytes: number, size: Size): boolean {
+export function canUploadAsIs(
+  type: string,
+  bytes: number,
+  size: Size,
+): boolean {
   return (
     FLOOR_PLAN_CONTENT_TYPES.includes(type) &&
     bytes <= MAX_FLOOR_PLAN_BYTES &&
@@ -72,11 +85,16 @@ export function canUploadAsIs(type: string, bytes: number, size: Size): boolean 
 }
 
 /** Case-insensitive match of a search against a unit and its room. */
-export function matchesSearch(query: string, unitName: string, roomName: string): boolean {
+export function matchesSearch(
+  query: string,
+  unitName: string,
+  roomName: string,
+): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return false;
   return (
-    unitName.toLowerCase().includes(needle) || roomName.toLowerCase().includes(needle)
+    unitName.toLowerCase().includes(needle) ||
+    roomName.toLowerCase().includes(needle)
   );
 }
 
@@ -84,14 +102,14 @@ export function matchesSearch(query: string, unitName: string, roomName: string)
 export function withUnitPosition(
   detail: FloorPlanDetailResponse,
   unitId: string,
-  position: UnitPosition | undefined
+  position: UnitPosition | undefined,
 ): FloorPlanDetailResponse {
   return {
     ...detail,
     rooms: detail.rooms.map((room) => ({
       ...room,
       units: room.units.map((unit) =>
-        unit.id === unitId ? { ...unit, position } : unit
+        unit.id === unitId ? { ...unit, position } : unit,
       ),
     })),
   };
@@ -112,7 +130,7 @@ function loadImage(file: Blob): Promise<HTMLImageElement> {
     };
     image.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error('This file could not be read as an image.'));
+      reject(new Error("This file could not be read as an image."));
     };
     image.src = url;
   });
@@ -123,7 +141,9 @@ function loadImage(file: Blob): Promise<HTMLImageElement> {
  * type and size go up untouched; anything else the browser can decode is
  * redrawn as a smaller JPEG.
  */
-export async function prepareFloorPlanImage(file: File): Promise<PreparedFloorPlan> {
+export async function prepareFloorPlanImage(
+  file: File,
+): Promise<PreparedFloorPlan> {
   const image = await loadImage(file);
   const original = { width: image.naturalWidth, height: image.naturalHeight };
 
@@ -132,24 +152,83 @@ export async function prepareFloorPlanImage(file: File): Promise<PreparedFloorPl
   }
 
   const target = fitWithin(original, RESIZED_FLOOR_PLAN_EDGE);
-  const canvas = document.createElement('canvas');
+  const canvas = document.createElement("canvas");
   canvas.width = target.width;
   canvas.height = target.height;
-  const context = canvas.getContext('2d');
+  const context = canvas.getContext("2d");
   if (!context) {
-    throw new Error('This browser cannot resize the image. Try a smaller file.');
+    throw new Error(
+      "This browser cannot resize the image. Try a smaller file.",
+    );
   }
   // JPEG has no transparency, so give transparent drawings a white background
-  context.fillStyle = '#ffffff';
+  context.fillStyle = "#ffffff";
   context.fillRect(0, 0, target.width, target.height);
   context.drawImage(image, 0, 0, target.width, target.height);
 
   const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, 'image/jpeg', 0.9)
+    canvas.toBlob(resolve, "image/jpeg", 0.9),
   );
   if (!blob || blob.size > MAX_FLOOR_PLAN_BYTES) {
-    throw new Error('This image is too large even after resizing. Try a smaller file.');
+    throw new Error(
+      "This image is too large even after resizing. Try a smaller file.",
+    );
   }
 
-  return { blob, contentType: 'image/jpeg', ...target };
+  return { blob, contentType: "image/jpeg", ...target };
+}
+
+/** How often to check on a suggestion job. */
+export const SUGGESTION_POLL_MS = 2000;
+
+/**
+ * Give up waiting after this long. The worker is stopped after five minutes,
+ * so a job still unfinished by now is not coming back.
+ */
+export const SUGGESTION_TIMEOUT_MS = 6 * 60 * 1000;
+
+/** A suggestion job that failed or never finished; the message is for the user. */
+export class SuggestionJobError extends Error {}
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Poll a suggestion job until it finishes. Resolves with the suggestions, or
+ * rejects with the job's own error message, which is worded for the user.
+ */
+export async function waitForSuggestionJob(
+  job: SuggestionJobResponse,
+  poll: () => Promise<SuggestionJobResponse>,
+  options: {
+    intervalMs?: number;
+    timeoutMs?: number;
+    wait?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<PlacementSuggestion[]> {
+  const {
+    intervalMs = SUGGESTION_POLL_MS,
+    timeoutMs = SUGGESTION_TIMEOUT_MS,
+    wait = sleep,
+  } = options;
+  let current = job;
+  let waited = 0;
+
+  while (current.status !== "complete") {
+    if (current.status === "failed") {
+      throw new SuggestionJobError(
+        current.error || "The AI could not analyze this floor plan.",
+      );
+    }
+    if (waited >= timeoutMs) {
+      throw new SuggestionJobError(
+        "The AI took too long to respond. Please try again.",
+      );
+    }
+    await wait(intervalMs);
+    waited += intervalMs;
+    current = await poll();
+  }
+
+  return current.suggestions;
 }

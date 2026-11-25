@@ -1,16 +1,16 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { floorPlansApi } from '../api';
-import { withUnitPosition } from '../lib/floorPlan';
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { floorPlansApi } from "../api";
+import { waitForSuggestionJob, withUnitPosition } from "../lib/floorPlan";
 import type {
   CreateFloorPlanRequest,
   FloorPlanDetailResponse,
   FloorPlanResponse,
-  PlacementSuggestionsResponse,
+  PlacementSuggestion,
   UnitPosition,
   UpdateFloorPlanRequest,
-} from '../types/generated';
+} from "../types/generated";
 
-const FLOOR_PLANS_KEY = 'floor-plans';
+const FLOOR_PLANS_KEY = "floor-plans";
 
 // Get all floor plans
 export const useFloorPlans = () => {
@@ -65,7 +65,7 @@ export const useDeleteFloorPlan = () => {
     mutationFn: floorPlansApi.delete,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: [FLOOR_PLANS_KEY] });
-      queryClient.invalidateQueries({ queryKey: ['rooms'] });
+      queryClient.invalidateQueries({ queryKey: ["rooms"] });
     },
   });
 };
@@ -79,7 +79,7 @@ interface PositionContext {
 function usePositionMutation<TVariables extends { unitId: string }, TData>(
   floorPlanId: string,
   mutationFn: (variables: TVariables) => Promise<TData>,
-  nextPosition: (variables: TVariables) => UnitPosition | undefined
+  nextPosition: (variables: TVariables) => UnitPosition | undefined,
 ) {
   const queryClient = useQueryClient();
   const queryKey = [FLOOR_PLANS_KEY, floorPlanId];
@@ -88,11 +88,12 @@ function usePositionMutation<TVariables extends { unitId: string }, TData>(
     mutationFn,
     onMutate: async (variables) => {
       await queryClient.cancelQueries({ queryKey });
-      const previous = queryClient.getQueryData<FloorPlanDetailResponse>(queryKey);
+      const previous =
+        queryClient.getQueryData<FloorPlanDetailResponse>(queryKey);
       if (previous) {
         queryClient.setQueryData<FloorPlanDetailResponse>(
           queryKey,
-          withUnitPosition(previous, variables.unitId, nextPosition(variables))
+          withUnitPosition(previous, variables.unitId, nextPosition(variables)),
         );
       }
       return { previous };
@@ -110,10 +111,14 @@ function usePositionMutation<TVariables extends { unitId: string }, TData>(
 
 // Place a shelving unit on a floor plan, or move it
 export const useSetUnitPosition = (floorPlanId: string) => {
-  return usePositionMutation<{ unitId: string; position: UnitPosition }, UnitPosition>(
+  return usePositionMutation<
+    { unitId: string; position: UnitPosition },
+    UnitPosition
+  >(
     floorPlanId,
-    ({ unitId, position }) => floorPlansApi.setUnitPosition(floorPlanId, unitId, position),
-    ({ position }) => position
+    ({ unitId, position }) =>
+      floorPlansApi.setUnitPosition(floorPlanId, unitId, position),
+    ({ position }) => position,
   );
 };
 
@@ -122,13 +127,19 @@ export const useRemoveUnitPosition = (floorPlanId: string) => {
   return usePositionMutation<{ unitId: string }, void>(
     floorPlanId,
     ({ unitId }) => floorPlansApi.removeUnitPosition(floorPlanId, unitId),
-    () => undefined
+    () => undefined,
   );
 };
 
-// Ask the AI where the unplaced units belong
+// Ask the AI where the unplaced units belong. The answer can take a minute or
+// two, so the server runs it as a job and this polls until it finishes.
 export const useSuggestPlacements = (floorPlanId: string) => {
-  return useMutation<PlacementSuggestionsResponse, Error, void>({
-    mutationFn: () => floorPlansApi.suggestPlacements(floorPlanId),
+  return useMutation<PlacementSuggestion[], Error, void>({
+    mutationFn: async () => {
+      const job = await floorPlansApi.startSuggestions(floorPlanId);
+      return waitForSuggestionJob(job, () =>
+        floorPlansApi.getSuggestionJob(floorPlanId, job.id),
+      );
+    },
   });
 };

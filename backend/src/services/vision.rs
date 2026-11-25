@@ -2,6 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::time::Duration;
 
 use crate::models::{
     FloorPlanRoom, ItemImportDraftItem, LocationUpdateProposal, PlacementSuggestion,
@@ -13,6 +14,11 @@ const VISION_MODEL: &str = "claude-sonnet-5-5";
 /// Output cap for a vision request. Thinking tokens count toward this, so it
 /// leaves room for reasoning plus the JSON answer.
 const VISION_MAX_TOKENS: u32 = 16000;
+
+/// How long to wait for one vision request. Item import runs inside the API
+/// Lambda and is cut off by API Gateway at 30 seconds anyway; floor plan
+/// suggestions run in a worker with a longer limit (see `infrastructure/`).
+const VISION_REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
 
 pub struct VisionService {
     client: Client,
@@ -93,7 +99,7 @@ impl VisionService {
         let api_key = env::var("ANTHROPIC_API_KEY")
             .map_err(|_| anyhow::anyhow!("ANTHROPIC_API_KEY environment variable not set"))?;
 
-        let client = Client::new();
+        let client = Client::builder().timeout(VISION_REQUEST_TIMEOUT).build()?;
 
         Ok(Self { client, api_key })
     }
@@ -182,8 +188,10 @@ impl VisionService {
             },
         ];
 
-        // Locating rooms on a drawing takes more reasoning than listing items
-        let text = self.request_text(content, "medium").await?;
+        // Locating rooms on a drawing and spacing units within them takes far
+        // more reasoning than listing items. This runs as a background job, so
+        // the extra time is acceptable.
+        let text = self.request_text(content, "high").await?;
 
         parse_floor_plan_response(&text, rooms)
     }
@@ -210,7 +218,15 @@ impl VisionService {
             .header("content-type", "application/json")
             .json(&request)
             .send()
-            .await?;
+            .await
+            .map_err(|e| {
+                tracing::error!("Anthropic API request failed: {:?}", e);
+                if e.is_timeout() {
+                    anyhow::anyhow!("The AI took too long to respond. Please try again.")
+                } else {
+                    anyhow::anyhow!("Could not reach the AI service. Please try again later.")
+                }
+            })?;
 
         if !response.status().is_success() {
             let status = response.status();

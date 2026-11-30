@@ -49,13 +49,35 @@ export default function FloorPlanDetailPage() {
 
   // Search text and the selected unit live in the URL so any view can be shared
   const [searchParams, setSearchParams] = useSearchParams();
-  const query = searchParams.get("q") ?? "";
+  const urlQuery = searchParams.get("q") ?? "";
   const selectedUnitId = searchParams.get("unit");
   const setParam = (key: "q" | "unit", value: string | null) => {
-    const next = new URLSearchParams(searchParams);
-    if (value) next.set(key, value);
-    else next.delete(key);
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (value) next.set(key, value);
+        else next.delete(key);
+        return next;
+      },
+      { replace: true, state: { fromFloorPlanPage: true } },
+    );
+  };
+
+  // The search box keeps its own state: URL updates land in a transition, so
+  // binding the input straight to the URL drops keystrokes while typing. Only
+  // navigations this page didn't make (a link, back/forward) replace the text.
+  const [query, setQuery] = useState(urlQuery);
+  const [seenLocationKey, setSeenLocationKey] = useState(location.key);
+  if (location.key !== seenLocationKey) {
+    setSeenLocationKey(location.key);
+    const ownWrite =
+      (location.state as { fromFloorPlanPage?: boolean } | null)
+        ?.fromFloorPlanPage === true;
+    if (!ownWrite && urlQuery !== query) setQuery(urlQuery);
+  }
+  const handleQueryChange = (value: string) => {
+    setQuery(value);
+    setParam("q", value);
   };
 
   const { data, isLoading, error } = useFloorPlan(id);
@@ -259,7 +281,7 @@ export default function FloorPlanDetailPage() {
           id="floor-plan-search"
           type="search"
           value={query}
-          onChange={(e) => setParam("q", e.target.value)}
+          onChange={(e) => handleQueryChange(e.target.value)}
           placeholder="Search shelving units or rooms..."
           className="max-w-sm text-foreground"
         />

@@ -27,6 +27,105 @@ export function createLambdaFunctions(
     tracingConfig: { mode: "Active" as const }, // Enable X-Ray
   };
 
+  // Environment shared by the API and worker functions in one region
+  const regionEnvironment = (
+    databaseUrl: pulumi.Input<string>,
+    bucket: pulumi.Input<string>,
+    region: string
+  ): Record<string, pulumi.Input<string>> => ({
+    DATABASE_URL: databaseUrl,
+    GOOGLE_CLIENT_ID: config.googleClientId,
+    GOOGLE_CLIENT_SECRET: config.googleClientSecret,
+    GOOGLE_REDIRECT_URL: pulumi.interpolate`https://${config.domainName}/api/auth/callback`,
+    APP_BASE_URL: pulumi.interpolate`https://${config.domainName}`,
+    ANTHROPIC_API_KEY: config.anthropicApiKey,
+    RECAPTCHA_SECRET_KEY: config.recaptchaSecretKey,
+    S3_BUCKET: bucket,
+    S3_REGION: region,
+    ALLOWED_EMAILS: config.allowedEmails,
+    RUST_LOG: "info",
+    // AWS_LAMBDA_FUNCTION_NAME is automatically set by AWS Lambda
+  });
+
+  const envEast = regionEnvironment(
+    database.connectionStringEast,
+    storage.photoBucket.id,
+    "us-east-1"
+  );
+  const envWest = regionEnvironment(
+    database.connectionStringWest,
+    storage.photoBucketReplica.id,
+    "us-east-2"
+  );
+
+  // Floor plan suggestion workers. AI placement can take longer than API
+  // Gateway's 30 second limit, so the API records a job and invokes the worker
+  // asynchronously. Same binary; WORKER_MODE makes it run jobs instead of HTTP.
+  // Only the worker gets the longer timeout. Names must keep the
+  // backend-east-N- prefix the deploy role is scoped to.
+  const workerConfig = {
+    ...lambdaConfig,
+    timeout: 300,
+    code: new pulumi.asset.FileArchive("./dist/bootstrap.zip"),
+  };
+
+  const workerEast = new aws.lambda.Function(
+    "backend-east-1-worker",
+    {
+      ...workerConfig,
+      environment: {
+        variables: { ...envEast, WORKER_MODE: "floor_plan_suggestions" },
+      },
+    },
+    { provider: providers.east }
+  );
+
+  const workerWest = new aws.lambda.Function(
+    "backend-east-2-worker",
+    {
+      ...workerConfig,
+      environment: {
+        variables: { ...envWest, WORKER_MODE: "floor_plan_suggestions" },
+      },
+    },
+    { provider: providers.west }
+  );
+
+  // A failed job is recorded on the job itself; a retry would only repeat a
+  // slow, paid request the user has already been told failed.
+  new aws.lambda.FunctionEventInvokeConfig(
+    "backend-east-1-worker-invoke-config",
+    { functionName: workerEast.name, maximumRetryAttempts: 0 },
+    { provider: providers.east }
+  );
+  new aws.lambda.FunctionEventInvokeConfig(
+    "backend-east-2-worker-invoke-config",
+    { functionName: workerWest.name, maximumRetryAttempts: 0 },
+    { provider: providers.west }
+  );
+
+  // Let the API functions start jobs. The role's permissions boundary (in
+  // aws-foundation) must also allow this.
+  new aws.iam.RolePolicy(
+    "lambda-invoke-worker-policy",
+    {
+      role: iamOutputs.lambdaRole.id,
+      policy: pulumi.all([workerEast.arn, workerWest.arn]).apply(([east, west]) =>
+        JSON.stringify({
+          Version: "2012-10-17",
+          Statement: [
+            {
+              Effect: "Allow",
+              Action: ["lambda:InvokeFunction"],
+              Resource: [east, west],
+            },
+          ],
+        })
+      ),
+    },
+    { provider: providers.east }
+  );
+
   // Lambda function in us-east-1
   const lambdaEast = new aws.lambda.Function(
     "backend-east-1",
@@ -34,20 +133,7 @@ export function createLambdaFunctions(
       ...lambdaConfig,
       code: new pulumi.asset.FileArchive("./dist/bootstrap.zip"),
       environment: {
-        variables: {
-          DATABASE_URL: database.connectionStringEast,
-          GOOGLE_CLIENT_ID: config.googleClientId,
-          GOOGLE_CLIENT_SECRET: config.googleClientSecret,
-          GOOGLE_REDIRECT_URL: pulumi.interpolate`https://${config.domainName}/api/auth/callback`,
-          APP_BASE_URL: pulumi.interpolate`https://${config.domainName}`,
-          ANTHROPIC_API_KEY: config.anthropicApiKey,
-          RECAPTCHA_SECRET_KEY: config.recaptchaSecretKey,
-          S3_BUCKET: storage.photoBucket.id,
-          S3_REGION: "us-east-1",
-          ALLOWED_EMAILS: config.allowedEmails,
-          RUST_LOG: "info",
-          // AWS_LAMBDA_FUNCTION_NAME is automatically set by AWS Lambda
-        },
+        variables: { ...envEast, FLOOR_PLAN_WORKER_FUNCTION: workerEast.name },
       },
     },
     { provider: providers.east }
@@ -60,20 +146,7 @@ export function createLambdaFunctions(
       ...lambdaConfig,
       code: new pulumi.asset.FileArchive("./dist/bootstrap.zip"),
       environment: {
-        variables: {
-          DATABASE_URL: database.connectionStringWest,
-          GOOGLE_CLIENT_ID: config.googleClientId,
-          GOOGLE_CLIENT_SECRET: config.googleClientSecret,
-          GOOGLE_REDIRECT_URL: pulumi.interpolate`https://${config.domainName}/api/auth/callback`,
-          APP_BASE_URL: pulumi.interpolate`https://${config.domainName}`,
-          ANTHROPIC_API_KEY: config.anthropicApiKey,
-          RECAPTCHA_SECRET_KEY: config.recaptchaSecretKey,
-          S3_BUCKET: storage.photoBucketReplica.id,
-          S3_REGION: "us-east-2",
-          ALLOWED_EMAILS: config.allowedEmails,
-          RUST_LOG: "info",
-          // AWS_LAMBDA_FUNCTION_NAME is automatically set by AWS Lambda
-        },
+        variables: { ...envWest, FLOOR_PLAN_WORKER_FUNCTION: workerWest.name },
       },
     },
     { provider: providers.west }

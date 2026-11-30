@@ -67,6 +67,7 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sigv4 = "1"
 # DSQL IAM authentication
 aws-sdk-dsql = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-lambda = { version = "1", features = ["behavior-version-latest"] }
 url = "2.5"
 urlencoding = "2.1"
 

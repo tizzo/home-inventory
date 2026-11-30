@@ -31,6 +31,13 @@ async fn main() -> anyhow::Result<()> {
         .await
         .expect("Failed to create database pool");
 
+    // The suggestion worker shares this binary but only runs background jobs.
+    // Migrations and the allowlist belong to the API function.
+    if env::var("WORKER_MODE").as_deref() == Ok(services::floor_plan::WORKER_MODE) {
+        tracing::info!("Running as floor plan suggestion worker");
+        return services::floor_plan::run_suggestion_worker(pool).await;
+    }
+
     tracing::info!("Running database migrations...");
 
     // Run migrations using migrations-v2 (single-statement files for DSQL compatibility)
